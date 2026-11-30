@@ -5105,7 +5105,8 @@ def catalog_editor(storage, data: Dict[str, pd.DataFrame], sheet: str, title: st
         if not motivo:
             st.error("Debe ingresar el motivo del cambio para auditoría.")
             return
-        new_df = df.copy()
+        # Permitir editar valores de texto y números sin conflictos StringDtype/Arrow.
+        new_df = df.astype(object).copy()
         mask = new_df[id_col].astype(str) == registro_id
         if not mask.any():
             st.error("No se encontró el registro seleccionado.")
@@ -5630,7 +5631,8 @@ def render_movement_crud_controls(storage, data: Dict[str, pd.DataFrame]) -> Non
                 new_values = nv_e
                 motivo = motivo_e
                 # Guardar cambios con auditoría
-                new_df = movimientos.copy()
+                # Conservar valores originales y admitir números en columnas de texto.
+                new_df = movimientos.astype(object).copy()
                 mask = new_df["movimiento_id"].astype(str) == mov_id
                 audit_rows = []
                 cantidad_cambio = False
@@ -5756,7 +5758,7 @@ def render_movement_crud_controls(storage, data: Dict[str, pd.DataFrame]) -> Non
                     danger=True,
                 )
                 if confirmed:
-                    new_df = movimientos.copy()
+                    new_df = movimientos.astype(object).copy()
                     mask = new_df["movimiento_id"].astype(str) == mov_id
                     new_df.loc[mask, "estado_movimiento"] = "Anulado"
                     new_df.loc[mask, "anulado_por"]       = current_username()
