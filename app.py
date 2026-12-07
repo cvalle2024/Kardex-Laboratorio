@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from actas_archivo import SHEET as ACTAS_SHEET, COLUMNS as ACTAS_COLUMNS, pack as pack_acta, latest_documents
 import html
 import re
 import secrets
@@ -91,6 +93,7 @@ SHEET_COLUMNS: Dict[str, List[str]] = {
         "campo", "valor_anterior", "valor_nuevo", "motivo", "detalle"
     ],
     "Config": ["clave", "valor"],
+    ACTAS_SHEET: ACTAS_COLUMNS,
 }
 
 # Hojas que se leen al iniciar el sistema.
@@ -178,6 +181,7 @@ PAGE_KARDEX = "5️⃣ Kardex consolidado"
 PAGE_STOCK = "6️⃣ Stock y alertas"
 PAGE_DASHBOARD = "7️⃣ Dashboard ejecutivo"
 PAGE_ENTREGAS = "8️⃣ Resumen de entregas"
+PAGE_ACTAS = "📄 Actas de entrega"
 PAGE_REPORTES = "9️⃣ Reportes y exportación"
 PAGE_IMPORTAR = "🔟 Importar Kardex anterior"
 
@@ -190,6 +194,7 @@ NAV_PAGES = [
     PAGE_STOCK,
     PAGE_DASHBOARD,
     PAGE_ENTREGAS,
+    PAGE_ACTAS,
     PAGE_REPORTES,
     PAGE_IMPORTAR,
 ]
@@ -754,6 +759,8 @@ class LocalExcelStorage:
             df = pd.read_excel(self.path, sheet_name=sheet, dtype=object,
                                keep_default_na=False if sheet in ("Movimientos", "Kardex_Consolidado") else True)
         except Exception:
+            if sheet == ACTAS_SHEET:
+                raise  # No confundir un error de lectura documental con archivo vacío.
             df = pd.DataFrame(columns=SHEET_COLUMNS[sheet])
         return ensure_columns(df, sheet)
 
@@ -1050,6 +1057,8 @@ class GoogleSheetsStorage:
         try:
             all_requests = []
             for sheet in SHEET_COLUMNS.keys():
+                if sheet == ACTAS_SHEET:
+                    continue  # Archivo opcional: no debe bloquear el formateo general.
                 rows = 0
                 if data is not None and sheet in data:
                     rows = len(ensure_columns(data.get(sheet, pd.DataFrame()), sheet))
@@ -1245,12 +1254,14 @@ class GoogleSheetsStorage:
         df = normalize_for_sheet(ensure_columns(df, sheet))
         values = df.values.tolist()
         append_range = quote(f"'{sheet}'!A1", safe="")
-        url = f"{self.base_url}/values/{append_range}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS&includeValuesInResponse=false"
+        value_mode = "RAW" if sheet == ACTAS_SHEET else "USER_ENTERED"
+        url = f"{self.base_url}/values/{append_range}:append?valueInputOption={value_mode}&insertDataOption=INSERT_ROWS&includeValuesInResponse=false"
         try:
             self._create_sheet_and_header(sheet)
             response = self._request("post", url, json={"values": values})
             # Se actualiza el formato de la pestaña para que los nuevos registros queden dentro del filtro y la tabla visual.
-            self.apply_table_format(sheet, data_rows=0, strict=False)
+            if sheet != ACTAS_SHEET:
+                self.apply_table_format(sheet, data_rows=0, strict=False)
             mark_data_dirty()
             return response
         except Exception as exc:
@@ -2226,7 +2237,7 @@ def render_login(storage, data: Dict[str, pd.DataFrame], mode: str) -> bool:
     return False
 
 def logout() -> None:
-    for key in ["auth_ok", "usuario", "nombre_usuario", "rol", "login_path_code", "login_path_created_at", "last_activity_ts"]:
+    for key in ["auth_ok", "usuario", "nombre_usuario", "rol", "login_path_code", "login_path_created_at", "last_activity_ts", "last_acta_pdf", "last_acta_filename", "last_acta_id", "last_acta_fingerprint", "last_acta_descargada", "last_acta_archivada"]:
         st.session_state.pop(key, None)
     rerun()
 
@@ -2375,7 +2386,9 @@ def clear_auth_state() -> None:
     """Limpia únicamente el estado de autenticación de la sesión actual."""
     for key in [
         "auth_ok", "usuario", "nombre_usuario", "rol",
-        "login_path_code", "login_path_created_at", "last_activity_ts"
+        "login_path_code", "login_path_created_at", "last_activity_ts",
+        "last_acta_pdf", "last_acta_filename", "last_acta_id", "last_acta_fingerprint",
+        "last_acta_descargada", "last_acta_archivada"
     ]:
         st.session_state.pop(key, None)
 
@@ -2561,7 +2574,7 @@ def page_inicio_operativo(data: Dict[str, pd.DataFrame], stock: pd.DataFrame, ka
             <div class="mini-card"><div class="mini-title">3. Operación diaria</div><div class="mini-sub">Registre ingresos, salidas, devoluciones y ajustes. El formulario toma datos del catálogo.</div></div>
             <div class="mini-card"><div class="mini-title">4. Control Kardex</div><div class="mini-sub">Revise existencia por producto/lote, salida acumulada, saldo y último destino.</div></div>
             <div class="mini-card"><div class="mini-title">5. Stock y alertas</div><div class="mini-sub">Consulte vencimientos, stock bajo y existencias disponibles.</div></div>
-            <div class="mini-card"><div class="mini-title">6. Reportes</div><div class="mini-sub">Genere reportes operativos y exportaciones autorizadas.</div></div>
+            <div class="mini-card"><div class="mini-title">6. Reportes</div><div class="mini-sub">Consulte actas de entrega y genere reportes y exportaciones autorizadas.</div></div>
         </div>
         """
     st.markdown(flujo_html, unsafe_allow_html=True)
@@ -2587,6 +2600,8 @@ def page_inicio_operativo(data: Dict[str, pd.DataFrame], stock: pd.DataFrame, ka
             nav_go(PAGE_MOVIMIENTOS)
         if c.button("📊 Reportes", use_container_width=True):
             nav_go(PAGE_REPORTES)
+    if user_has_permission(data, "exportar_reportes") and st.button("📄 Actas de entrega — consultar o recuperar PDF", use_container_width=True):
+        nav_go(PAGE_ACTAS)
     st.write("")
     if st.button(f"➡️ {boton_texto}", use_container_width=True):
         nav_go(boton_page)
@@ -2959,8 +2974,8 @@ def build_acta_entrega_pdf(
     story.append(Paragraph(f"{ciudad} {fecha_larga_es(fecha_entrega)}", normal_right))
     story.append(Spacer(1, 0.18 * inch))
 
-    story.append(Paragraph(f"<b>{recibe_nombre}</b>", bold))
-    story.append(Paragraph(sitio, normal))
+    story.append(Paragraph(f"<b>{safe_html(recibe_nombre)}</b>", bold))
+    story.append(Paragraph(safe_html(sitio), normal))
     story.append(Spacer(1, 0.20 * inch))
 
     story.append(Paragraph(
@@ -2984,8 +2999,8 @@ def build_acta_entrega_pdf(
         Paragraph("<b>ORDEN DE<br/>COMPRA</b>", normal_center),
     ]]
     for r in salida_rows:
-        desc = clean_str(r.get("producto", ""))
-        marca = clean_str(r.get("marca", ""))
+        desc = safe_html(r.get("producto", ""))
+        marca = safe_html(r.get("marca", ""))
         if marca:
             desc = f"{desc}<br/><font size='8'>Marca: {marca}</font>"
         cantidad = float(r.get("cantidad", 0) or 0)
@@ -2994,10 +3009,10 @@ def build_acta_entrega_pdf(
         orden_compra_txt = clean_str(r.get("orden_compra", "")) or "—"
         data_table.append([
             Paragraph(desc, normal_center),
-            Paragraph(f"{cantidad_txt} {unidad}", normal_center),
+            Paragraph(f"{cantidad_txt} {safe_html(unidad)}", normal_center),
             Paragraph(format_date(r.get("fecha_vencimiento", "")), normal_center),
-            Paragraph(clean_str(r.get("lote", "")), normal_center),
-            Paragraph(orden_compra_txt, normal_center),
+            Paragraph(safe_html(r.get("lote", "")), normal_center),
+            Paragraph(safe_html(orden_compra_txt), normal_center),
         ])
 
     table = Table(data_table, colWidths=[2.05 * inch, 1.45 * inch, 1.20 * inch, 1.00 * inch, 1.10 * inch], hAlign="CENTER")
@@ -3042,9 +3057,9 @@ def build_acta_entrega_pdf(
     firma_table = Table([
         [firma_entrega_cell, "____________________________"],
         [Paragraph("<b>Entregué conforme</b>", small_center), Paragraph("<b>Recibí conforme</b>", small_center)],
-        [Paragraph(f"<b>{entrega_nombre}</b>", small_center), Paragraph(f"<b>{recibe_nombre}</b>", small_center)],
-        [Paragraph(entrega_cargo, small_center), Paragraph(recibe_cargo, small_center)],
-        [Paragraph("Programa VIHCA<br/>Asociado al Centro de Estudios en Salud, de la<br/>Universidad del Valle de Guatemala", small_center), Paragraph(sitio, small_center)],
+        [Paragraph(f"<b>{safe_html(entrega_nombre)}</b>", small_center), Paragraph(f"<b>{safe_html(recibe_nombre)}</b>", small_center)],
+        [Paragraph(safe_html(entrega_cargo), small_center), Paragraph(safe_html(recibe_cargo), small_center)],
+        [Paragraph("Programa VIHCA<br/>Asociado al Centro de Estudios en Salud, de la<br/>Universidad del Valle de Guatemala", small_center), Paragraph(safe_html(sitio), small_center)],
     ], colWidths=[3.25 * inch, 3.25 * inch], rowHeights=[1.10 * inch, None, None, None, None])
     firma_style = [
         ("ALIGN", (0, 0), (-1, -1), "CENTER"),
@@ -3067,16 +3082,229 @@ def build_acta_entrega_pdf(
         "de VIHCA asignado, después de su recepción y firma)"
     )
     if clean_str(observacion):
-        note += f"<br/><br/><b>Observación:</b> {clean_str(observacion)}"
+        note += f"<br/><br/><b>Observación:</b> {safe_html(observacion)}"
     story.append(Paragraph(note, note_style))
 
     doc.build(story)
     return buffer.getvalue()
 
 
+def acta_rows_fingerprint(rows: list[dict]) -> str:
+    """Huella de los campos impresos y de identidad de la entrega."""
+    fields = ('movimiento_id', 'fecha', 'producto_id', 'producto', 'marca', 'lote',
+              'orden_compra', 'solicitante', 'personal', 'fecha_vencimiento', 'unidad',
+              'cantidad', 'observacion', 'recibe_nombre', 'recibe_cargo', 'acta_entrega_id')
+    normalized = []
+    for row in rows:
+        item = {k: clean_str(row.get(k, '')) for k in fields}
+        for k in ('fecha', 'fecha_vencimiento'):
+            item[k] = format_date(item[k])
+        try:
+            item['cantidad'] = format(float(item['cantidad']), '.15g')
+        except (ValueError, TypeError):
+            pass
+        normalized.append(item)
+    normalized.sort(key=lambda row: row['movimiento_id'])
+    return hashlib.sha256(json.dumps(normalized, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
+
+
+def grupos_actas(movimientos: pd.DataFrame) -> dict:
+    """Agrupa solo salidas. Una devolución con el mismo ID nunca se agrega al PDF."""
+    df = ensure_columns(movimientos, 'Movimientos')
+    df = df[df['tipo_movimiento'].map(normalize_movement_text).eq('salida')].copy()
+    df['acta_entrega_id'] = df['acta_entrega_id'].map(clean_str)
+    result = {}
+    for aid, group in df[df['acta_entrega_id'].ne('')].groupby('acta_entrega_id', sort=False):
+        rows = group.to_dict('records')
+        ids = group['movimiento_id'].map(clean_str)
+        shared = ('solicitante', 'personal', 'recibe_nombre', 'recibe_cargo', 'observacion', 'fecha', 'usuario_registro')
+        inconsistent = any((group[c].map(format_date if c == 'fecha' else clean_str).nunique() > 1) for c in shared)
+        invalid = (ids.eq('').any() or ids.duplicated().any() or inconsistent
+                   or not clean_str(rows[0].get('solicitante')) or not clean_str(rows[0].get('personal'))
+                   or pd.isna(parse_fecha(rows[0].get('fecha'))))
+        qty = pd.to_numeric(group['cantidad'], errors='coerce')
+        invalid = invalid or qty.isna().any() or (~np.isfinite(qty)).any() or (qty <= 0).any()
+        valid = valid_movement_mask(group)
+        state = ('Anulada' if not valid.any() else 'Anulación parcial' if not valid.all()
+                 else 'Datos inconsistentes' if invalid else 'Vigente')
+        result[aid] = {'rows': rows, 'state': state, 'fingerprint': acta_rows_fingerprint(rows)}
+    return result
+
+
+def snapshot_acta(aid, rows, solicitante_info, personal_info, fecha, recibe_nombre,
+                  recibe_cargo, observacion, tipo_entrega_texto, firma_entrega_b64='', reconstruida=False):
+    """Congela los datos de impresión y firma disponible al registrar la salida."""
+    return {
+        'acta_id': aid, 'fingerprint': acta_rows_fingerprint(rows),
+        'rows': [{k: clean_str(v) for k, v in row.items()} for row in rows],
+        'solicitante_info': {k: clean_str(solicitante_info.get(k, '')) for k in ('unidad_solicitante', 'responsable')},
+        'personal_info': {k: clean_str(personal_info.get(k, '')) for k in ('nombre', 'cargo')},
+        'fecha': format_date(fecha), 'recibe_nombre': clean_str(recibe_nombre),
+        'recibe_cargo': clean_str(recibe_cargo), 'observacion': clean_str(observacion),
+        'tipo_entrega_texto': clean_str(tipo_entrega_texto),
+        'firma_entrega_b64': clean_str(firma_entrega_b64), 'reconstruida': reconstruida, 'pdf_b64': '',
+    }
+
+
+def pdf_desde_snapshot(doc):
+    return build_acta_entrega_pdf(
+        doc['rows'], doc['solicitante_info'], doc['personal_info'], doc['fecha'],
+        doc['recibe_nombre'], doc['recibe_cargo'], observacion=doc['observacion'],
+        tipo_entrega_texto=doc['tipo_entrega_texto'], firma_entrega_b64=doc['firma_entrega_b64'],
+    )
+
+
+def guardar_archivo_acta(storage, doc):
+    """Única escritura del módulo: pestaña documental, nunca Movimientos."""
+    storage.append_rows(ACTAS_SHEET, pack_acta(doc['acta_id'], doc, pd.Timestamp.now().isoformat(), current_username()))
+
+
+def leer_archivo_actas(storage):
+    return latest_documents(storage.load(ACTAS_SHEET).to_dict('records'))
+
+
+def estado_documental(group, entry):
+    if group['state'] != 'Vigente':
+        return group['state']
+    if not entry:
+        return 'Sin archivo previo'
+    if entry['error']:
+        return 'Archivo incompleto / dañado'
+    doc = entry['document']
+    if doc.get('fingerprint') != group['fingerprint']:
+        return 'Salida modificada'
+    if doc.get('pdf_b64'):
+        return 'Reconstruida' if doc.get('reconstruida') else 'Generada'
+    return 'Pendiente'
+
+
+def reconstruir_snapshot_acta(aid, group, data, categoria, cargo):
+    """No aplica firmas actuales a salidas antiguas sin evidencia de la firma original."""
+    rows = [dict(r) for r in group['rows']]
+    first = rows[0]
+    for row in rows:
+        product = get_first_match(data['Productos'], 'producto_id', clean_str(row.get('producto_id')))
+        row['categoria'] = clean_str(product.get('categoria'))
+    sitio = clean_str(first['solicitante'])
+    person = clean_str(first['personal'])
+    note = clean_str(first.get('observacion'))
+    note += (' | ' if note else '') + 'Reconstrucción documental a partir de la salida registrada; no es copia del PDF original. Firma y sello pendientes de validación.'
+    return snapshot_acta(aid, rows, {'unidad_solicitante': sitio}, {'nombre': person, 'cargo': cargo},
+                         first['fecha'], first.get('recibe_nombre'), first.get('recibe_cargo'),
+                         note, categoria, '', reconstruida=True)
+
+
+def page_actas_entrega(storage, data):
+    section_header('📄 Actas de entrega', 'Consulte, genere y descargue documentos de salidas registradas. No modifica existencias.')
+    if not require_permission(data, 'exportar_reportes', 'consultar y descargar actas'):
+        return
+    # Lectura independiente: si el archivo no está disponible, los demás módulos siguen funcionando.
+    try:
+        movimientos = storage.load('Movimientos')
+        archive = leer_archivo_actas(storage)
+    except Exception as exc:
+        st.error('No se pudo consultar el historial de actas. Revise la conexión y la pestaña Actas_Archivo. ' + exception_detail(exc))
+        return
+    groups = grupos_actas(movimientos)
+    no_id = movimientos['tipo_movimiento'].map(normalize_movement_text).eq('salida') & movimientos['acta_entrega_id'].map(clean_str).eq('')
+    if no_id.any():
+        st.warning(f'{int(no_id.sum())} líneas de salida no tienen identificador de acta. No se agrupan automáticamente para evitar mezclar entregas.')
+    if not groups:
+        st.info('No hay salidas con identificador de acta. Registre una salida para empezar.')
+        return
+    info = []
+    for aid, group in groups.items():
+        first = group['rows'][0]
+        info.append({'Acta': aid, 'Fecha': format_date(first['fecha']), 'Sitio': clean_str(first['solicitante']),
+                     'Entrega': clean_str(first['personal']), 'Líneas': len(group['rows']),
+                     'Estado': estado_documental(group, archive.get(aid))})
+    table = pd.DataFrame(info).sort_values(['Fecha', 'Acta'], ascending=False)
+    cols = st.columns(4)
+    cols[0].metric('Entregas', len(table))
+    cols[1].metric('PDF archivados vigentes', int(table['Estado'].isin(['Generada','Reconstruida']).sum()))
+    cols[2].metric('Por generar / recuperar', int(table['Estado'].isin(['Pendiente','Sin archivo previo']).sum()))
+    cols[3].metric('Requieren revisión', int((~table['Estado'].isin(['Generada','Reconstruida','Pendiente','Sin archivo previo'])).sum()))
+    a,b = st.columns(2)
+    query = a.text_input('Buscar número de acta, sitio o responsable', key='actas_buscar').strip().casefold()
+    estado = b.selectbox('Estado documental', ['Todos'] + sorted(table['Estado'].unique().tolist()), key='actas_estado')
+    a,b = st.columns(2)
+    desde = a.date_input('Desde (fecha de entrega)', value=None, key='actas_desde')
+    hasta = b.date_input('Hasta (fecha de entrega)', value=None, key='actas_hasta')
+    if desde and hasta and desde > hasta:
+        st.warning('La fecha desde no puede ser posterior a la fecha hasta.'); return
+    view = table.copy()
+    if query:
+        view = view[view[['Acta','Sitio','Entrega']].apply(lambda r: query in ' '.join(r).casefold(), axis=1)]
+    if estado != 'Todos':
+        view = view[view['Estado'].eq(estado)]
+    dates = to_date(view['Fecha'])
+    if desde:
+        view = view[dates.ge(pd.Timestamp(desde))]
+    if hasta:
+        view = view[to_date(view['Fecha']).le(pd.Timestamp(hasta))]
+    st.dataframe(view, hide_index=True, use_container_width=True)
+    if view.empty:
+        st.info('No hay entregas con estos filtros.'); return
+    selected = st.selectbox('Seleccionar entrega', view['Acta'].tolist(), format_func=lambda x: f"{x} | {groups[x]['rows'][0]['solicitante']} | {format_date(groups[x]['rows'][0]['fecha'])}", key='actas_seleccion')
+    group = groups[selected]
+    entry = archive.get(selected)
+    status = estado_documental(group, entry)
+    first = group['rows'][0]
+    st.markdown(f'#### Detalle de entrega · {selected}')
+    st.write(f"Fecha: {format_date(first['fecha'])} · Sitio: {clean_str(first['solicitante'])} · Entregó: {clean_str(first['personal'])}")
+    st.write(f"Recibió: {clean_str(first.get('recibe_nombre')) or 'No registrado'} · {status}")
+    detail = pd.DataFrame(group['rows'])[['producto','marca','lote','fecha_vencimiento','orden_compra','cantidad','unidad','estado_movimiento']]
+    st.dataframe(detail, hide_index=True, use_container_width=True)
+    if status not in ('Generada','Reconstruida','Pendiente','Sin archivo previo'):
+        st.warning('No se emite un documento vigente para una salida anulada, modificada, inconsistente o con archivo dañado. Revise con el administrador. El archivo original no se elimina.')
+        return
+    if status in ('Generada','Reconstruida'):
+        doc = entry['document']
+        if doc.get('reconstruida'):
+            st.warning('Documento reconstruido: no es copia del PDF original; requiere firma y sello de validación.')
+        else:
+            st.success('PDF archivado. Se descarga la misma copia generada por el sistema.')
+        pdf = base64.b64decode(doc['pdf_b64'], validate=True)
+        st.download_button('⬇️ Descargar acta archivada (PDF)', data=pdf, file_name=f'acta_entrega_{selected}.pdf', mime='application/pdf', key=f'acta_archivo_dl_{selected}', use_container_width=True)
+        return
+    if not require_permission(data, 'registrar_movimientos', 'generar actas pendientes'):
+        return
+    if status == 'Pendiente':
+        doc = entry['document']
+        st.info('Se utilizarán los datos y texto de entrega conservados en el momento del registro.')
+    else:
+        st.warning('Salida anterior sin PDF ni datos documentales archivados. Se reconstruirá con los datos disponibles, sin insertar firmas digitales actuales.')
+        inferred = []
+        for row in group['rows']:
+            product = get_first_match(data['Productos'], 'producto_id', clean_str(row['producto_id']))
+            inferred.append({'categoria': product.get('categoria', '')})
+        categoria = st.text_input('Texto de categoría (verificar antes de emitir)', value=acta_tipo_entrega_desde_categorias(inferred), key=f'acta_legacy_cat_{selected}')
+        cargo = st.text_input('Cargo histórico de quien entregó (si se conoce)', key=f'acta_legacy_cargo_{selected}')
+        doc = reconstruir_snapshot_acta(selected, group, data, categoria, cargo)
+    confirmed = st.checkbox('Confirmo que revisé los datos de la entrega y deseo generar el PDF.', key=f'acta_confirm_{selected}')
+    if st.button('Generar y archivar PDF', disabled=not confirmed, type='primary', use_container_width=True, key=f'acta_generate_{selected}'):
+        try:
+            # Revalidación antes de emitir; no se confía en una selección antigua.
+            live = grupos_actas(storage.load('Movimientos')).get(selected)
+            latest = leer_archivo_actas(storage).get(selected)
+            if not live or live['state'] != 'Vigente' or live['fingerprint'] != group['fingerprint']:
+                raise ValueError('La salida cambió. Actualice la página y vuelva a revisar.')
+            if estado_documental(live, latest) != status:
+                raise ValueError('El estado del archivo cambió. Actualice la página.')
+            pdf = pdf_desde_snapshot(doc)
+            doc = dict(doc, pdf_b64=base64.b64encode(pdf).decode('ascii'))
+            guardar_archivo_acta(storage, doc)
+            append_audit(storage, 'GENERAR_ACTA', 'Actas de entrega', selected, detalle='Reconstrucción histórica' if doc.get('reconstruida') else 'Generación diferida')
+        except Exception as exc:
+            st.error('No se pudo archivar el PDF. No se modificó el inventario. ' + exception_detail(exc)); return
+        set_flash('Acta generada y archivada correctamente.'); rerun()
+
+
 def hay_acta_pendiente_descarga() -> bool:
     """True si existe un acta generada que todavía no fue descargada por el usuario."""
-    return bool(st.session_state.get("last_acta_pdf")) and not st.session_state.get("last_acta_descargada", True)
+    return (bool(st.session_state.get("last_acta_pdf"))
+            and not st.session_state.get("last_acta_descargada", True)
+            and not st.session_state.get("last_acta_archivada", False))
 
 
 def _boton_guardar_como(pdf_bytes: bytes, filename: str) -> None:
@@ -3159,7 +3387,7 @@ def render_acta_download_panel(*, bloqueo: bool = False) -> None:
                 <div style="font-size:13px; color:#CBD5E1; margin-top:4px;">
                     La salida se registró correctamente y se generó el acta <b>{acta_id}</b>.
                     Para evitar perderla, <b>debe descargar el acta antes de continuar</b>.
-                    No podrá registrar una nueva salida hasta descargarla.
+                    No se pudo confirmar el archivo persistente. No podrá registrar una nueva salida hasta descargarla.
                 </div>
             </div>""",
             unsafe_allow_html=True,
@@ -3265,7 +3493,7 @@ def page_movimiento(storage, data: Dict[str, pd.DataFrame], stock: pd.DataFrame)
             """,
         )
 
-    def _sync_after_save(rows: list[dict], message: str) -> None:
+    def _sync_after_save(rows: list[dict], message: str, level: str = "success") -> None:
         sync_data = dict(data)
         sync_data["Movimientos"] = ensure_columns(
             pd.concat([ensure_columns(data["Movimientos"], "Movimientos"), pd.DataFrame(rows)], ignore_index=True),
@@ -3290,7 +3518,7 @@ def page_movimiento(storage, data: Dict[str, pd.DataFrame], stock: pd.DataFrame)
                 })
             append_audit_rows(storage, audit_rows)
             sync_kardex_consolidado_sheet(storage, sync_data)
-            set_flash(message)
+            set_flash(message, level)
         except Exception as exc:
             set_flash(f"Registros guardados. No se pudo actualizar Kardex_Consolidado o auditoría: {exc}", "warning")
         bump_form_nonce("mov_form_nonce")
@@ -3528,9 +3756,14 @@ def page_movimiento(storage, data: Dict[str, pd.DataFrame], stock: pd.DataFrame)
     # SALIDA CON CARRITO
     # ========================================================
     if tipo == "Salida":
-        # ── BLOQUEO: si hay un acta generada y aún no descargada, se obliga a descargarla
-        # antes de permitir registrar una nueva salida. El acta queda guardada temporalmente
-        # en la sesión, así que no se pierde aunque el usuario haya olvidado descargarla.
+        # V40: el bloqueo solo aplica si el PDF quedó únicamente en sesión por fallo del archivo persistente.
+        last_id = st.session_state.get("last_acta_id", "")
+        last_fp = st.session_state.get("last_acta_fingerprint", "")
+        if last_id and last_fp:
+            last_group = grupos_actas(movimientos).get(last_id)
+            if not last_group or last_group["state"] != "Vigente" or last_group["fingerprint"] != last_fp:
+                st.session_state.pop("last_acta_pdf", None)
+                st.session_state["last_acta_descargada"] = True
         if hay_acta_pendiente_descarga():
             st.markdown("<div class='form-card'>", unsafe_allow_html=True)
             render_acta_download_panel(bloqueo=True)
@@ -3819,7 +4052,7 @@ def page_movimiento(storage, data: Dict[str, pd.DataFrame], stock: pd.DataFrame)
             )
             st.caption("Redacción automática del acta (la categoría puede ajustarse antes de confirmar):")
             st.text(acta_parrafo_entrega(cart, solicitante))
-            generar_acta = st.checkbox("Generar acta de entrega en PDF", value=True)
+            generar_acta = st.checkbox("Generar acta de entrega en PDF", value=True, help="Si desmarca esta opción, puede generarla después en Actas de entrega.")
             submitted = st.form_submit_button("📤 Solicitar salida →", use_container_width=True)
         st.markdown("</div>", unsafe_allow_html=True)
 
@@ -3871,7 +4104,7 @@ def page_movimiento(storage, data: Dict[str, pd.DataFrame], stock: pd.DataFrame)
                     st.error(f"La cantidad del lote {item.get('lote')} supera el stock disponible.")
                     return
             fecha_ts   = pd.Timestamp.now()   # timestamp del momento exacto de guardado (para el ID del acta)
-            acta_id    = f"ACTA-{fecha_ts.strftime('%Y%m%d%H%M%S')}"
+            acta_id    = f"ACTA-{fecha_ts.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8].upper()}"
             ids = next_movement_ids(movimientos, len(cart))
             rows = []
             for mov_id, item in zip(ids, cart):
@@ -3900,22 +4133,46 @@ def page_movimiento(storage, data: Dict[str, pd.DataFrame], stock: pd.DataFrame)
                     "recibe_nombre": recibe_nombre,
                     "recibe_cargo": recibe_cargo,
                 })
+            # La salida se registra una sola vez. Después, el archivo documental es independiente.
+            personal_info = get_first_match(personal_df, "nombre", personal)
+            firma_entrega_b64 = get_firma_personal(data, personal_info.get("personal_id", ""))
+            doc = snapshot_acta(acta_id, rows, solicitante_info, personal_info, fecha, recibe_nombre,
+                                recibe_cargo, observacion, tipo_entrega_texto, firma_entrega_b64)
             storage.append_rows("Movimientos", rows)
-            if generar_acta:
-                personal_info = get_first_match(personal_df, "nombre", personal)
-                firma_entrega_b64 = get_firma_personal(data, personal_info.get("personal_id", ""))
-                pdf_bytes = build_acta_entrega_pdf(
-                    rows, solicitante_info, personal_info, fecha, recibe_nombre, recibe_cargo,
-                    observacion=observacion, tipo_entrega_texto=tipo_entrega_texto,
-                    firma_entrega_b64=firma_entrega_b64,
-                )
-                st.session_state["last_acta_pdf"] = pdf_bytes
-                st.session_state["last_acta_filename"] = f"acta_entrega_{acta_id}_{clean_str(solicitante).replace(' ', '_')}.pdf"
-                st.session_state["last_acta_id"] = acta_id
-                # Marca el acta como NO descargada → activa el bloqueo hasta que el usuario la descargue.
-                st.session_state["last_acta_descargada"] = False
             st.session_state["salida_cart"] = []
-            _sync_after_save(rows, f"Salida guardada correctamente: {len(rows)} insumo(s) registrados individualmente. Acta: {acta_id}.")
+            # Limpiar carrito inmediatamente: un fallo documental jamás invita a repetir la salida.
+            pdf_bytes = None
+            archive_ok = False
+            problems = []
+            if generar_acta:
+                try:
+                    pdf_bytes = pdf_desde_snapshot(doc)
+                    doc['pdf_b64'] = base64.b64encode(pdf_bytes).decode('ascii')
+                except Exception as exc:
+                    problems.append("PDF pendiente: " + exception_detail(exc))
+            try:
+                guardar_archivo_acta(storage, doc)
+                archive_ok = True
+            except Exception as exc:
+                problems.append("No se pudo guardar el archivo documental: " + exception_detail(exc))
+            if pdf_bytes:
+                st.session_state["last_acta_pdf"] = pdf_bytes
+                st.session_state["last_acta_filename"] = f"acta_entrega_{acta_id}.pdf"
+                st.session_state["last_acta_id"] = acta_id
+                st.session_state["last_acta_fingerprint"] = doc['fingerprint']
+                # Solo se conserva el bloqueo de seguridad si no hay copia persistente.
+                st.session_state["last_acta_descargada"] = False
+                st.session_state["last_acta_archivada"] = archive_ok
+            if archive_ok and pdf_bytes:
+                append_audit(storage, 'GENERAR_ACTA', 'Actas de entrega', acta_id, detalle='Generación inmediata')
+            msg = f"Salida guardada correctamente: {len(rows)} insumo(s). Acta: {acta_id}."
+            if problems:
+                msg += " Atención: " + safe_html(" | ".join(problems)) + ". No repita la salida; consulte Actas de entrega."
+            elif not generar_acta:
+                msg += " Puede generar el PDF más tarde en Actas de entrega."
+            else:
+                msg += " PDF archivado; puede descargarlo ahora o después."
+            _sync_after_save(rows, msg, "warning" if problems else "success")
         return
 
     # ========================================================
@@ -5925,7 +6182,9 @@ def page_admin(storage, data: Dict[str, pd.DataFrame], mode: str) -> None:
         status_rows = []
         for sheet in expected:
             df = ensure_columns(data.get(sheet, pd.DataFrame()), sheet)
-            if sheet == "Kardex_Consolidado":
+            if sheet == ACTAS_SHEET:
+                estado_hoja = "Archivo documental: se verifica al abrir Actas de entrega"
+            elif sheet == "Kardex_Consolidado":
                 estado_hoja = "Calculada desde Movimientos; se sincroniza a Google Sheets con el botón"
             else:
                 estado_hoja = "OK"
@@ -6020,7 +6279,7 @@ def main() -> None:
         st.session_state["page"] = page
         st.divider()
         st.markdown("**Estructura lógica**")
-        st.caption("1. Acceso → 2. Catálogos → 3. Movimientos → 4. Kardex/Stock → 5. Entregas/Reportes")
+        st.caption("1. Acceso → 2. Catálogos → 3. Movimientos → 4. Kardex/Stock → 5. Entregas/Actas/Reportes")
         st.divider()
         if st.button("Cerrar sesión", use_container_width=True):
             logout()
@@ -6042,6 +6301,8 @@ def main() -> None:
         page_dashboard(data, stock)
     elif page == PAGE_ENTREGAS:
         page_resumen_entregas(data)
+    elif page == PAGE_ACTAS:
+        page_actas_entrega(storage, data)
     elif page == PAGE_REPORTES:
         page_reportes(data, stock, kardex)
     elif page == PAGE_IMPORTAR:

@@ -324,3 +324,7 @@ Regla clave: los movimientos del Kardex no se eliminan; se anulan o corrigen par
 ## V25 - Corrección de estructura Google Sheets
 
 Esta versión agrega migración automática para crear las hojas nuevas `Permisos_Usuarios` y `Auditoria_Cambios` si la base fue creada con una versión anterior. Se recomienda tener en Secrets: `AUTO_MIGRATE_GOOGLE_SHEETS = true`.
+
+## V40 — Historial de actas
+
+Nueva opción **Actas de entrega**: emisión inmediata o diferida, consulta por entrega y recuperación del PDF archivado sin descontar nuevamente el inventario. Se conserva el formato institucional. Los documentos anteriores sin archivo se reconstruyen únicamente con los datos registrados y sin firma digital actual. Consulte [NOTAS_V40_HISTORIAL_ACTAS.md](NOTAS_V40_HISTORIAL_ACTAS.md) para actualización, permisos, migración y pruebas.
