@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from actas_archivo import SHEET as ACTAS_SHEET, COLUMNS as ACTAS_COLUMNS, pack as pack_acta, latest_documents
+from actas_archivo import SHEET as ACTAS_SHEET, COLUMNS as ACTAS_COLUMNS, pack as pack_acta, latest_documents, document_history, corrected_document
 import html
 import re
 import secrets
@@ -3147,9 +3147,12 @@ def snapshot_acta(aid, rows, solicitante_info, personal_info, fecha, recibe_nomb
 
 
 def pdf_desde_snapshot(doc):
+    observacion = doc['observacion']
+    if doc.get('correccion'):
+        observacion = (observacion + ' | ' if observacion else '') + 'Acta corregida en los datos del receptor. Requiere nueva validación, firma y sello.'
     return build_acta_entrega_pdf(
         doc['rows'], doc['solicitante_info'], doc['personal_info'], doc['fecha'],
-        doc['recibe_nombre'], doc['recibe_cargo'], observacion=doc['observacion'],
+        doc['recibe_nombre'], doc['recibe_cargo'], observacion=observacion,
         tipo_entrega_texto=doc['tipo_entrega_texto'], firma_entrega_b64=doc['firma_entrega_b64'],
     )
 
@@ -3174,6 +3177,8 @@ def estado_documental(group, entry):
     if doc.get('fingerprint') != group['fingerprint']:
         return 'Salida modificada'
     if doc.get('pdf_b64'):
+        if doc.get('correccion'):
+            return 'Corregida'
         return 'Reconstruida' if doc.get('reconstruida') else 'Generada'
     return 'Pendiente'
 
@@ -3192,6 +3197,63 @@ def reconstruir_snapshot_acta(aid, group, data, categoria, cargo):
     return snapshot_acta(aid, rows, {'unidad_solicitante': sitio}, {'nombre': person, 'cargo': cargo},
                          first['fecha'], first.get('recibe_nombre'), first.get('recibe_cargo'),
                          note, categoria, '', reconstruida=True)
+
+
+def render_acta_correccion(storage, data, aid, group, entry):
+    doc = entry['document']
+    version = entry['version_id']
+    with st.expander('Historial de versiones del acta'):
+        try:
+            history = document_history(storage.load(ACTAS_SHEET).to_dict('records'), aid)
+            for item in reversed(history):
+                old = item['document'] or {}
+                vid = item['version_id']
+                label = 'Vigente' if vid == version else 'Histórica (no vigente)'
+                st.write(f"{label} | {item['creado_en']} | {item['creado_por']}")
+                if item['error']:
+                    st.warning('Versión dañada: ' + item['error']); continue
+                correction = old.get('correccion')
+                if correction:
+                    st.write('Corrección: ' + correction['nombre_anterior'] + ' → ' + correction['nombre_nuevo'])
+                    st.caption('Motivo: ' + correction['motivo'])
+                if old.get('pdf_b64'):
+                    st.download_button('Descargar ' + label + ' (PDF)', base64.b64decode(old['pdf_b64'], validate=True),
+                                       file_name=f'acta_{aid}_{vid}.pdf', mime='application/pdf', key=f'hist_{aid}_{vid}')
+                else:
+                    st.caption('Registro pendiente de emisión, sin PDF.')
+        except Exception as exc:
+            st.warning('No se pudo consultar el historial: ' + exception_detail(exc))
+    if not user_has_permission(data, 'editar_movimientos'):
+        st.caption('La corrección requiere permiso de edición de movimientos.'); return
+    with st.expander('✏️ Corregir acta de entrega'):
+        key = f'corr_{aid}_{version}'
+        name = st.text_input('Nombre correcto de quien recibe *', value=doc.get('recibe_nombre') or doc.get('solicitante_info', {}).get('responsable') or 'Responsable del sitio', key=key+'_name', max_chars=200)
+        cargo = st.text_input('Cargo de quien recibe', value=doc.get('recibe_cargo') or 'Responsable / receptor', key=key+'_cargo', max_chars=200)
+        reason = st.text_area('Motivo de la corrección *', key=key+'_reason', max_chars=1000)
+        st.caption('Vista previa del receptor:')
+        st.write(name.strip(), cargo.strip(), doc['solicitante_info'].get('unidad_solicitante', ''))
+        st.info('Se conservan fecha, sitio, productos, cantidades y acta original. No se registra una salida nueva. La firma digital anterior no se reutiliza; se requiere nueva firma y sello.')
+        confirmed = st.checkbox('Confirmo la corrección y la nueva validación del documento.', key=key+'_confirm')
+        if st.button('Guardar corrección y generar PDF', type='primary', disabled=not (confirmed and name.strip() and reason.strip()), key=key+'_save'):
+            try:
+                if not user_has_permission(data, 'editar_movimientos') or not user_has_permission(data, 'exportar_reportes'):
+                    raise ValueError('Permiso insuficiente.')
+                live = grupos_actas(storage.load('Movimientos')).get(aid)
+                latest = leer_archivo_actas(storage).get(aid)
+                if not live or live['state'] != 'Vigente' or live['fingerprint'] != group['fingerprint']:
+                    raise ValueError('La salida cambió. Actualice y revise antes de corregir.')
+                if not latest or latest['error'] or latest['version_id'] != version or estado_documental(live, latest) not in ('Generada','Reconstruida','Corregida'):
+                    raise ValueError('La versión vigente cambió. Actualice y vuelva a revisar.')
+                updated = corrected_document(latest['document'], version, name, cargo, reason, current_username(), pd.Timestamp.now().isoformat())
+                updated['pdf_b64'] = base64.b64encode(pdf_desde_snapshot(updated)).decode('ascii')
+                guardar_archivo_acta(storage, updated)
+                c = updated['correccion']
+                append_audit(storage, 'CORREGIR_ACTA', 'Actas de entrega', aid, campo='Receptor y cargo',
+                             valor_anterior=c['nombre_anterior'] + ' | ' + c['cargo_anterior'],
+                             valor_nuevo=c['nombre_nuevo'] + ' | ' + c['cargo_nuevo'], motivo=c['motivo'], detalle='Versión anterior: ' + version)
+            except Exception as exc:
+                st.error('No se pudo confirmar la corrección. Consulte el historial antes de reintentar. ' + exception_detail(exc)); return
+            set_flash('Acta corregida y archivada. Descargue el PDF vigente.'); rerun()
 
 
 def page_actas_entrega(storage, data):
@@ -3221,9 +3283,9 @@ def page_actas_entrega(storage, data):
     table = pd.DataFrame(info).sort_values(['Fecha', 'Acta'], ascending=False)
     cols = st.columns(4)
     cols[0].metric('Entregas', len(table))
-    cols[1].metric('PDF archivados vigentes', int(table['Estado'].isin(['Generada','Reconstruida']).sum()))
+    cols[1].metric('PDF archivados vigentes', int(table['Estado'].isin(['Generada','Reconstruida','Corregida']).sum()))
     cols[2].metric('Por generar / recuperar', int(table['Estado'].isin(['Pendiente','Sin archivo previo']).sum()))
-    cols[3].metric('Requieren revisión', int((~table['Estado'].isin(['Generada','Reconstruida','Pendiente','Sin archivo previo'])).sum()))
+    cols[3].metric('Requieren revisión', int((~table['Estado'].isin(['Generada','Reconstruida','Corregida','Pendiente','Sin archivo previo'])).sum()))
     a,b = st.columns(2)
     query = a.text_input('Buscar número de acta, sitio o responsable', key='actas_buscar').strip().casefold()
     estado = b.selectbox('Estado documental', ['Todos'] + sorted(table['Estado'].unique().tolist()), key='actas_estado')
@@ -3252,20 +3314,25 @@ def page_actas_entrega(storage, data):
     first = group['rows'][0]
     st.markdown(f'#### Detalle de entrega · {selected}')
     st.write(f"Fecha: {format_date(first['fecha'])} · Sitio: {clean_str(first['solicitante'])} · Entregó: {clean_str(first['personal'])}")
-    st.write(f"Recibió: {clean_str(first.get('recibe_nombre')) or 'No registrado'} · {status}")
+    receiver_doc = (entry or {}).get('document') or {}
+    receptor = receiver_doc.get('recibe_nombre') or receiver_doc.get('solicitante_info', {}).get('responsable') or first.get('recibe_nombre')
+    st.write(f"Receptor documental: {clean_str(receptor) or 'No registrado'} · {status}")
     detail = pd.DataFrame(group['rows'])[['producto','marca','lote','fecha_vencimiento','orden_compra','cantidad','unidad','estado_movimiento']]
     st.dataframe(detail, hide_index=True, use_container_width=True)
-    if status not in ('Generada','Reconstruida','Pendiente','Sin archivo previo'):
+    if status not in ('Generada','Reconstruida','Corregida','Pendiente','Sin archivo previo'):
         st.warning('No se emite un documento vigente para una salida anulada, modificada, inconsistente o con archivo dañado. Revise con el administrador. El archivo original no se elimina.')
         return
-    if status in ('Generada','Reconstruida'):
+    if status in ('Generada','Reconstruida','Corregida'):
         doc = entry['document']
         if doc.get('reconstruida'):
             st.warning('Documento reconstruido: no es copia del PDF original; requiere firma y sello de validación.')
         else:
-            st.success('PDF archivado. Se descarga la misma copia generada por el sistema.')
+            st.success('PDF archivado. Se descarga la versión vigente.')
+        if doc.get('correccion'):
+            st.warning('Acta corregida: requiere nueva firma y sello. El PDF anterior se conserva en el historial.')
         pdf = base64.b64decode(doc['pdf_b64'], validate=True)
         st.download_button('⬇️ Descargar acta archivada (PDF)', data=pdf, file_name=f'acta_entrega_{selected}.pdf', mime='application/pdf', key=f'acta_archivo_dl_{selected}', use_container_width=True)
+        render_acta_correccion(storage, data, selected, group, entry)
         return
     if not require_permission(data, 'registrar_movimientos', 'generar actas pendientes'):
         return

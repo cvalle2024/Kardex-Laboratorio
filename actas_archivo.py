@@ -63,9 +63,48 @@ def latest_documents(records):
     latest = {}
     # Las fechas ISO se guardan como texto RAW; el orden de la hoja desempata.
     # El archivo sigue siendo correcto incluso si se ordenan las filas manualmente.
-    for (acta_id, _), rows in sorted(versions.items(), key=lambda item: str(item[1][0]['creado_en'])):
+    for (acta_id, version_id), rows in sorted(versions.items(), key=lambda item: str(item[1][0]['creado_en'])):
         try:
-            latest[acta_id] = {'document': unpack(rows), 'error': ''}
+            latest[acta_id] = {'document': unpack(rows), 'error': '', 'version_id': version_id}
         except Exception as exc:
-            latest[acta_id] = {'document': None, 'error': str(exc)}
+            latest[acta_id] = {'document': None, 'error': str(exc), 'version_id': version_id}
     return latest
+
+
+def document_history(records, acta_id):
+    """Todas las versiones, incluso las pendientes o dañadas, sin reescribir filas."""
+    versions = {}
+    for row in records:
+        if str(row['acta_id']) == str(acta_id):
+            versions.setdefault(str(row['version_id']), []).append(row)
+    result = []
+    for vid, rows in sorted(versions.items(), key=lambda item: str(item[1][0]['creado_en'])):
+        first = rows[0]
+        entry = dict(version_id=vid, creado_en=str(first['creado_en']), creado_por=str(first['creado_por']))
+        try:
+            entry.update(document=unpack(rows), error='')
+        except Exception as exc:
+            entry.update(document=None, error=str(exc))
+        result.append(entry)
+    return result
+
+
+def corrected_document(original, parent_version, name, cargo, reason, user, timestamp):
+    """Copia documental: no toca filas de salida ni su huella de identidad."""
+    from copy import deepcopy
+    name, cargo, reason = name.strip(), cargo.strip(), reason.strip()
+    if not name or not reason:
+        raise ValueError('El nombre y el motivo son obligatorios.')
+    if not original.get('pdf_b64') or not parent_version:
+        raise ValueError('Se requiere un PDF archivado válido.')
+    old_name = original.get('recibe_nombre') or original.get('solicitante_info', {}).get('responsable') or 'Responsable del sitio'
+    old_cargo = original.get('recibe_cargo') or 'Responsable / receptor'
+    cargo = cargo or 'Responsable / receptor'
+    if (name, cargo) == (old_name, old_cargo):
+        raise ValueError('No hay cambios en el receptor.')
+    doc = deepcopy(original)
+    doc.update(recibe_nombre=name, recibe_cargo=cargo, firma_entrega_b64='', pdf_b64='')
+    doc['correccion'] = dict(parent_version=parent_version, nombre_anterior=old_name,
+                             cargo_anterior=old_cargo, nombre_nuevo=name, cargo_nuevo=cargo,
+                             motivo=reason, usuario=user, fecha=timestamp)
+    return doc
